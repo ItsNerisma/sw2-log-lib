@@ -25,6 +25,10 @@ typedef struct {
 extern const LogModuleName __rodata_start
     __attribute__((visibility("hidden")));
 
+/* Weak, so that logging does not link libounce's time module into programs that do
+ * not use it. */
+#pragma weak timeGetServiceSession_SystemClock
+
 static atomic_flag g_logLock = ATOMIC_FLAG_INIT;
 static char g_logName[LOG_NAME_BYTES];
 // Optional sub-stream within one app's folder: when set, the day file becomes
@@ -116,6 +120,16 @@ static void logDateFromEpoch(u64 epochSeconds, LogDate* out) {
                            (out->month <= 2u ? 1u : 0u));
 }
 
+// Returns the clock that libounce opened for the program, or NULL. An NRO has one by
+// default, and SM then refuses it a second time:u session.
+static Service* logProgramClock(void) {
+    if (timeGetServiceSession_SystemClock == NULL) {
+        return NULL;
+    }
+    Service* clock = timeGetServiceSession_SystemClock(TimeType_UserSystemClock);
+    return clock != NULL && serviceIsActive(clock) ? clock : NULL;
+}
+
 // time:s is declared by system NPDMs such as migration; time:u covers regular
 // applications. Try both through the normal sm: session first.
 static bool logOpenTimeLocked(void) {
@@ -188,9 +202,6 @@ static bool logOpenLocked(void) {
     if (!g_logSmOpen) {
         return false;
     }
-    if (!g_logTimeOpen && !logOpenTimeLocked()) {
-        return false;
-    }
     if (!g_logFsOpen && R_SUCCEEDED(fsInitialize())) {
         g_logFsOpen = true;
     }
@@ -208,8 +219,16 @@ static bool logOpenLocked(void) {
 }
 
 static bool logReadTimeLocked(u64* outEpoch) {
+    // Look again for each line: the program can open or close its clock at any time.
+    Service* clock = logProgramClock();
+    if (clock == NULL) {
+        if (!g_logTimeOpen && !logOpenTimeLocked()) {
+            return false;
+        }
+        clock = &g_logClock;
+    }
     u64 epoch = 0;
-    if (R_FAILED(serviceDispatchOut(&g_logClock, 0, epoch))) {
+    if (R_FAILED(serviceDispatchOut(clock, 0, epoch))) {
         return false;
     }
     *outEpoch = epoch;
